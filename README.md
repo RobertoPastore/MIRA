@@ -22,15 +22,18 @@ Questo README mostra prima **il codice di partenza** (facile, didattico), poi
 l'essenza dell'Agentic RAG, con `DOCS` personalizzati su MIRA.
 
 ```python
-import os, json, sqlite3
-from dotenv import load_dotenv
-from openai import OpenAI
+# --- Import delle librerie necessarie ---
+import os                              # per leggere le variabili d'ambiente (chiave API)
+import json                            # per serializzare i risultati dei tool in stringhe JSON
+import sqlite3                         # per il database in memoria degli ordini
+from dotenv import load_dotenv         # carica le variabili dal file .env
+from openai import OpenAI              # client ufficiale OpenAI (chat + embedding)
 
 # 1) Setup: carica la chiave API dal file .env e crea il client OpenAI.
-load_dotenv()
-assert os.getenv("OPENAI_API_KEY"), "Imposta OPENAI_API_KEY nel .env"
-client = OpenAI()
-MODEL = "gpt-4o-mini"
+load_dotenv()                          # legge il file .env e popola os.environ
+assert os.getenv("OPENAI_API_KEY"), "Imposta OPENAI_API_KEY nel .env"  # guardrail: senza chiave non si prosegue
+client = OpenAI()                      # client unificato: usato sia per chat sia per embedding
+MODEL = "gpt-4o-mini"                  # modello economico e veloce, ideale per laboratorio
 
 # 2) Knowledge Base: la "memoria" documentale dell'agente.
 # Ogni stringa è un documento che l'agente può recuperare con search_kb.
@@ -46,63 +49,63 @@ DOCS = [
 # 3) Retriever semantico: cerca per SIGNIFICATO (embedding + cosine similarity).
 # Formula:  sim(q,d) = (q · d) / (||q|| ||d||)
 # ChromaDB se disponibile, altrimenti fallback NumPy (come nel notebook).
-USE_CHROMA = True
+USE_CHROMA = True                      # flag: indica quale path è stato preso
 try:
-    import chromadb
+    import chromadb                    # vector database embedded
     from chromadb.utils import embedding_functions
     ef = embedding_functions.OpenAIEmbeddingFunction(
-        api_key=os.getenv("OPENAI_API_KEY"), model_name="text-embedding-3-small")
-    coll = chromadb.Client().get_or_create_collection("kb", embedding_function=ef)
-    coll.add(documents=DOCS, ids=[f"d{i}" for i in range(len(DOCS))])
+        api_key=os.getenv("OPENAI_API_KEY"), model_name="text-embedding-3-small")  # funzione embedding OpenAI
+    coll = chromadb.Client().get_or_create_collection("kb", embedding_function=ef)  # collection = contenitore indicizzato
+    coll.add(documents=DOCS, ids=[f"d{i}" for i in range(len(DOCS))])  # indicizza i documenti con id d0, d1, ...
 
     def search_kb(query: str, k: int = 3) -> str:
-        res = coll.query(query_texts=[query], n_results=k)
-        return json.dumps(res["documents"][0], ensure_ascii=False)
-except Exception:
+        res = coll.query(query_texts=[query], n_results=k)            # Chroma calcola embedding + similarità internamente
+        return json.dumps(res["documents"][0], ensure_ascii=False)    # restituisce i k documenti più simili come JSON
+except Exception:                      # fallback didattico se Chroma non è installato o fallisce
     USE_CHROMA = False
-    import numpy as np
+    import numpy as np                 # fallback con NumPy + cosine similarity manuale
 
     def _embed(texts):
-        r = client.embeddings.create(model="text-embedding-3-small", input=texts)
-        return np.array([d.embedding for d in r.data])
+        r = client.embeddings.create(model="text-embedding-3-small", input=texts)  # chiama l'API embedding di OpenAI
+        return np.array([d.embedding for d in r.data])  # matrice: una riga per testo, una colonna per dimensione
 
-    _M = _embed(DOCS)  # indicizza una volta sola
+    _M = _embed(DOCS)                  # indicizza una volta sola all'avvio (matrice documenti)
 
     def search_kb(query: str, k: int = 3) -> str:
-        q = _embed([query])[0]
-        sims = _M @ q / (np.linalg.norm(_M, axis=1) * np.linalg.norm(q) + 1e-9)
-        idx = sims.argsort()[::-1][:k]
-        return json.dumps([DOCS[i] for i in idx], ensure_ascii=False)
+        q = _embed([query])[0]         # embedding della query (un solo vettore)
+        sims = _M @ q / (np.linalg.norm(_M, axis=1) * np.linalg.norm(q) + 1e-9)  # similarità coseno con tutti i documenti
+        idx = sims.argsort()[::-1][:k]  # indici dei k documenti più simili (dal più al meno)
+        return json.dumps([DOCS[i] for i in idx], ensure_ascii=False)  # restituisce i documenti migliori come JSON
 
 # 4) Dato strutturato: SQLite in memoria con gli ordini.
-db = sqlite3.connect(":memory:")
-db.execute("CREATE TABLE orders(id INT, status TEXT, days INT)")
+db = sqlite3.connect(":memory:")       # DB in memoria: esiste solo durante l'esecuzione
+db.execute("CREATE TABLE orders(id INT, status TEXT, days INT)")  # tabella ordini: id, stato, giorni di attesa
 db.executemany("INSERT INTO orders VALUES (?,?,?)",
-               [(1, "pending", 80), (2, "shipped", 2), (3, "pending", 10)])
-db.commit()
+               [(1, "pending", 80), (2, "shipped", 2), (3, "pending", 10)])  # ordini di esempio
+db.commit()                            # salva le modifiche
 
 def query_orders(status: str) -> str:
-    rows = db.execute("SELECT id, days FROM orders WHERE status=?", (status,)).fetchall()
-    return json.dumps({"rows": [list(r) for r in rows]})
+    rows = db.execute("SELECT id, days FROM orders WHERE status=?", (status,)).fetchall()  # query parametrica (sicura)
+    return json.dumps({"rows": [list(r) for r in rows]})  # restituisce le righe come JSON
 
 # 5) Registry + Tools: collegano il NOME del tool (deciso dall'LLM) alla
 #    FUNZIONE Python. Le description in TOOLS guidano la scelta del modello.
-REGISTRY = {
-    "search_kb": lambda query: search_kb(query),
-    "query_orders": query_orders,
+REGISTRY = {                           # rubrica: nome tool -> funzione Python da eseguire
+    "search_kb": lambda query: search_kb(query),     # cerca nella Knowledge Base
+    "query_orders": query_orders,                    # interroga il DB degli ordini
 }
-TOOLS = [
+TOOLS = [                              # descrizione dei tool per il modello (formato OpenAI "function")
     {"type": "function", "function": {
-        "name": "search_kb",
-        "description": "Cerca nella Knowledge Base di MIRA: agenti, tool, RAG, MCP, escalation.",
+        "name": "search_kb",           # nome che il modello userà per chiamare il tool
+        "description": "Cerca nella Knowledge Base di MIRA: agenti, tool, RAG, MCP, escalation.",  # guida la scelta del modello
         "parameters": {"type": "object",
                        "properties": {"query": {"type": "string", "description": "Testo della ricerca semantica."}},
-                       "required": ["query"]}}},
+                       "required": ["query"]}}},  # parametro obbligatorio
     {"type": "function", "function": {
         "name": "query_orders",
         "description": "Ordini per stato (con giorni di attesa).",
         "parameters": {"type": "object",
-                       "properties": {"status": {"type": "string", "enum": ["pending", "shipped", "cancelled"]}},
+                       "properties": {"status": {"type": "string", "enum": ["pending", "shipped", "cancelled"]}},  # valori ammessi
                        "required": ["status"]}}},
 ]
 
@@ -110,21 +113,21 @@ TOOLS = [
 #    A ogni step: chiama il modello -> se c'è tool_call lo esegue e aggiunge
 #    il risultato ai messaggi -> il modello ragiona di nuovo. Stop a max_steps.
 def agent(task, max_steps=6):
-    messages = [
-        {"role": "system", "content": "Sei un agente MIRA. Usa i tool per rispondere e cita le fonti."},
-        {"role": "user", "content": task},
+    messages = [                       # stato conversazionale: si allunga a ogni step
+        {"role": "system", "content": "Sei un agente MIRA. Usa i tool per rispondere e cita le fonti."},  # comportamento dell'agente
+        {"role": "user", "content": task},  # richiesta dell'utente
     ]
-    for s in range(max_steps):
-        m = client.chat.completions.create(model=MODEL, messages=messages, tools=TOOLS).choices[0].message
-        messages.append(m)
-        if not m.tool_calls:
-            return m.content  # risposta finale
-        for tc in m.tool_calls:
-            print(f"[{s}] -> {tc.function.name}({tc.function.arguments})")
-            arguments = json.loads(tc.function.arguments)
-            res = REGISTRY[tc.function.name](**arguments)
-            messages.append({"role": "tool", "tool_call_id": tc.id, "content": res})
-    return "Max steps."
+    for s in range(max_steps):         # guardrail: massimo max_steps iterazioni (evita loop infiniti)
+        m = client.chat.completions.create(model=MODEL, messages=messages, tools=TOOLS).choices[0].message  # chiama il modello con i tool disponibili
+        messages.append(m)             # aggiunge la risposta del modello allo stato
+        if not m.tool_calls:           # se non ci sono tool_calls, il modello ha prodotto la risposta finale
+            return m.content
+        for tc in m.tool_calls:        # esegue ogni tool call uno per uno
+            print(f"[{s}] -> {tc.function.name}({tc.function.arguments})")  # log didattico: tool scelto + argomenti
+            arguments = json.loads(tc.function.arguments)  # gli argomenti arrivano come stringa JSON: li converte in dict
+            res = REGISTRY[tc.function.name](**arguments)   # dispatcher: cerca la funzione nel REGISTRY e la invoca
+            messages.append({"role": "tool", "tool_call_id": tc.id, "content": res})  # aggiunge il risultato come messaggio role='tool'
+    return "Max steps."                # guardrail: interrompe se l'agente non converge
 
 # Test: multi-hop emergente (query_orders -> search_kb -> risposta).
 print(agent("C'è un ordine pending da 80 giorni: cosa dice la procedura MIRA?"))
